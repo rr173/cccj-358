@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from .clock import ManualClock
 from .db import DB
 from .docs import FIELDS, DocumentService
+from .drafts import DraftError, DraftService
 from .packages import (
     PackageConflict,
     PackageError,
@@ -102,6 +103,27 @@ class AcknowledgeIn(BaseModel):
     rev_id: str
 
 
+class DraftCreateIn(BaseModel):
+    doc_id: str
+    editors: list[str] = Field(default_factory=list)
+    reviewers: list[str] = Field(default_factory=list)
+
+
+class DraftEditIn(BaseModel):
+    rev_no: int
+    request_id: str
+    start: int
+    end: int
+    text: str = ""
+
+
+class DraftAnnotateIn(BaseModel):
+    rev_no: int
+    start: int
+    end: int
+    text: str
+
+
 def _require_user(x_user: Optional[str]) -> str:
     if not x_user:
         raise HTTPException(status_code=401, detail="X-User header required")
@@ -133,6 +155,7 @@ def create_app(
         app.state.training = TrainingService(
             app.state.db, app.state.clock, training_admin
         )
+        app.state.drafts = DraftService(app.state.db, app.state.clock)
         app.state.hooks = NoopHooks()
         app.state.purge_wait_timeout = 10.0
         # 重启后从持久化标记恢复"已清除"内存门闩
@@ -354,6 +377,89 @@ def create_app(
             return await s.packages.withdraw(package_id, user)
         except PackageError as exc:
             raise _package_error(exc)
+
+    # ------------------------------------------------------------ 协作草稿 ----
+    def _draft_error(exc: DraftError) -> HTTPException:
+        return HTTPException(status_code=exc.status, detail=exc.message)
+
+    @app.post("/drafts")
+    async def create_draft(req: Request, payload: DraftCreateIn,
+                           x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.create(
+                user, payload.doc_id, payload.editors, payload.reviewers
+            )
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.get("/drafts/{draft_id}")
+    async def get_draft(req: Request, draft_id: str,
+                        x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.get(draft_id, user)
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.get("/drafts/{draft_id}/revisions/{rev_no}")
+    async def get_draft_revision(req: Request, draft_id: str, rev_no: int,
+                                 x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.revision_body(draft_id, user, rev_no)
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.post("/drafts/{draft_id}/edits")
+    async def edit_draft(req: Request, draft_id: str, payload: DraftEditIn,
+                         x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.edit(
+                draft_id, user, payload.rev_no, payload.request_id,
+                payload.start, payload.end, payload.text,
+            )
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.post("/drafts/{draft_id}/annotations")
+    async def annotate_draft(req: Request, draft_id: str,
+                             payload: DraftAnnotateIn,
+                             x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.annotate(
+                draft_id, user, payload.rev_no, payload.start,
+                payload.end, payload.text,
+            )
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.post("/drafts/{draft_id}/annotations/{ann_id}/resolve")
+    async def resolve_annotation(req: Request, draft_id: str, ann_id: str,
+                                 x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.resolve_annotation(draft_id, ann_id, user)
+        except DraftError as exc:
+            raise _draft_error(exc)
+
+    @app.post("/drafts/{draft_id}/close")
+    async def close_draft(req: Request, draft_id: str,
+                          x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.drafts.close(draft_id, user)
+        except DraftError as exc:
+            raise _draft_error(exc)
 
     # ------------------------------------------------------------ 培训 ----
     def _training_error(exc: TrainingError) -> HTTPException:

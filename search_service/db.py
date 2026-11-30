@@ -236,6 +236,80 @@ CREATE TABLE IF NOT EXISTS training_qualification_acks (
 );
 CREATE INDEX IF NOT EXISTS idx_training_qual_acks_ack
     ON training_qualification_acks(ack_id);
+
+-- ---------------------------------------------------------------- 协作草稿 ----
+-- 草稿从一篇文档"开稿时"的现行正文复制一份基线（base_body），之后与
+-- 文档的普通换版完全隔离。草稿自己的修订号是成功编辑的次数（从 0 起）。
+-- 修订不复制全文：每次成功编辑只持久化"插入的那段文字 + 在当时的当前稿
+-- 中的落点"，完整稿件由基线 + 逐次编辑重放得到（见 drafts.py）。
+CREATE TABLE IF NOT EXISTS drafts (
+    draft_id    TEXT PRIMARY KEY,
+    doc_id      TEXT NOT NULL,
+    initiator   TEXT NOT NULL,
+    base_rev_id TEXT NOT NULL,
+    base_body   TEXT,
+    rev_no      INTEGER NOT NULL,
+    created_at  REAL NOT NULL,
+    closed      INTEGER NOT NULL DEFAULT 0,
+    closed_at   REAL,
+    -- 文档被彻底清除后置 1 并把 base_body 抹空；此后任何接口都不可访问。
+    purged      INTEGER NOT NULL DEFAULT 0,
+    purged_at   REAL
+);
+CREATE INDEX IF NOT EXISTS idx_drafts_doc ON drafts(doc_id);
+
+-- role 取 editor / reviewer。发起人在开稿时同时写入两种角色；名单固定。
+CREATE TABLE IF NOT EXISTS draft_participants (
+    draft_id TEXT NOT NULL,
+    role     TEXT NOT NULL,
+    "user"   TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    PRIMARY KEY(draft_id, role, "user")
+);
+CREATE INDEX IF NOT EXISTS idx_draft_participants_user
+    ON draft_participants("user");
+
+-- 每一次成功编辑一行。seq 即该次编辑产生的草稿修订号（1,2,...）。
+-- text 只保存本次插入的文字（删除时为空串），绝不保存整篇正文。
+-- applied_start/applied_end 是本次替换在"编辑时当前稿"中的实际落点，
+-- 由基线顺序重放即可重建任意历史修订，无需为每个修订复制全文。
+CREATE TABLE IF NOT EXISTS draft_edits (
+    draft_id      TEXT NOT NULL,
+    seq           INTEGER NOT NULL,
+    author        TEXT NOT NULL,
+    request_id    TEXT NOT NULL,
+    basis_rev_no  INTEGER NOT NULL,
+    start         INTEGER NOT NULL,
+    end           INTEGER NOT NULL,
+    text          TEXT,
+    applied_start INTEGER NOT NULL,
+    applied_end   INTEGER NOT NULL,
+    created_at    REAL NOT NULL,
+    PRIMARY KEY(draft_id, seq),
+    -- 同一参与者、同一草稿内的请求编号唯一，用于幂等重送与参数一致性检查。
+    UNIQUE(draft_id, author, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_draft_edits_draft ON draft_edits(draft_id, seq);
+
+-- 批注锚在"提交时所依据修订"里选中的原字符上（anchors_json 是一组
+-- [来源种类, 来源编号, 起始偏移, 结束偏移] 的区间）。显示时把原字符
+-- 映射到当前稿的位置；一旦原字符消失或不再连续，lost=1 永久失去定位，
+-- 但讨论文字与结清状态保留。文档清除时 text/anchors_json 一并抹空。
+CREATE TABLE IF NOT EXISTS draft_annotations (
+    ann_id        TEXT PRIMARY KEY,
+    draft_id      TEXT NOT NULL,
+    author        TEXT NOT NULL,
+    text          TEXT,
+    basis_rev_no  INTEGER NOT NULL,
+    anchors_json  TEXT,
+    created_at    REAL NOT NULL,
+    resolved      INTEGER NOT NULL DEFAULT 0,
+    resolved_at   REAL,
+    lost          INTEGER NOT NULL DEFAULT 0,
+    lost_at       REAL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_annotations_draft
+    ON draft_annotations(draft_id);
 """
 
 

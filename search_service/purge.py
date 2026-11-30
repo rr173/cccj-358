@@ -214,6 +214,27 @@ async def purge_document(
                 await db.invalidate_acks_for_doc(
                     c, doc_id, now, "document purged"
                 )
+                # 协作草稿：挂在该文档下的草稿（含已关闭的）连同基线正文、
+                # 逐次编辑插入的文字与批注文字全部删除。清除成功后新接口
+                # 与存储都不再能读出这些内容。
+                await c.execute(
+                    "DELETE FROM draft_edits WHERE draft_id IN "
+                    "(SELECT draft_id FROM drafts WHERE doc_id=?)",
+                    (doc_id,),
+                )
+                await c.execute(
+                    "DELETE FROM draft_annotations WHERE draft_id IN "
+                    "(SELECT draft_id FROM drafts WHERE doc_id=?)",
+                    (doc_id,),
+                )
+                await c.execute(
+                    "DELETE FROM draft_participants WHERE draft_id IN "
+                    "(SELECT draft_id FROM drafts WHERE doc_id=?)",
+                    (doc_id,),
+                )
+                await c.execute(
+                    "DELETE FROM drafts WHERE doc_id=?", (doc_id,)
+                )
         except BaseException:
             # 超时等失败路径：字节未动，撤销门闩，允许客户端重试。
             await registry.cancel_purge(doc_id)

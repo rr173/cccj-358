@@ -8,7 +8,7 @@ Python 3.11 + FastAPI + SQLite（aiosqlite）实现的带快照语义、游标�
 ```bash
 pip install fastapi aiosqlite httpx uvicorn pydantic
 python -m search_service --db ./portal.db --port 8000 --training-admin trainadmin
-pytest          # 78 个测试（含并发、断连、重启恢复、随机交错压力、培训签收）
+pytest          # 110 个测试（含并发、断连、重启恢复、随机交错压力、培训签收、协作草稿）
 ```
 
 所有请求用 `X-User` 头标识调用者（演示用，生产应换成认证令牌）。
@@ -41,6 +41,13 @@ pytest          # 78 个测试（含并发、断连、重启恢复、随机交�
 | GET | `/training/courses/{id}/progress` | 学员签收进度与当前资格 |
 | POST | `/training/courses/{id}/acknowledgements` | 学员签收手册（`{"doc_id", "rev_id"}`） |
 | POST | `/training/courses/{id}/qualification` | 领取（或重领仍有效的）资格编号 |
+| POST | `/drafts` | 从文档现行正文开一份协作草稿（固定编辑/审阅名单） |
+| GET | `/drafts/{id}` | 读取草稿当前稿与批注（须参与者且此刻可读文档） |
+| GET | `/drafts/{id}/revisions/{rev_no}` | 读取草稿任一历史修订的正文 |
+| POST | `/drafts/{id}/edits` | 编辑按修订号 + 请求编号提交一段正文替换 |
+| POST | `/drafts/{id}/annotations` | 审阅者添加批注（锚定一段原文字） |
+| POST | `/drafts/{id}/annotations/{ann_id}/resolve` | 批注作者结清自己的批注 |
+| POST | `/drafts/{id}/close` | 仅发起人关闭草稿（关闭后任何人不可访问） |
 
 ## 关键语义如何落地
 
@@ -96,8 +103,8 @@ pytest          # 78 个测试（含并发、断连、重启恢复、随机交�
 
 除在读租约（进程死亡即意味着响应终止，无需持久化）外，全部状态都在
 SQLite：文档/修订、读权、trigram 索引、会话/候选、游标 HMAC 密钥、
-清除标记、课程/名单/签收/资格。重启后旧会话、旧游标、旧修订文本、
-清除状态、培训进度与资格全部可恢复。
+清除标记、课程/名单/签收/资格、协作草稿/修订/成功请求/批注。重启后旧
+会话、旧游标、旧修订文本、清除状态、培训进度与资格、草稿全部可恢复。
 
 ## 培训签收与资格核发
 
@@ -298,10 +305,153 @@ X-User: alice
   批准记录，并把字段写入历史中该篇的旧值置空、标记失效。因此新功能的
   存储与接口都不会再读到该篇待审值或用于撤回的旧内容。
 
+协作草稿同理：清除事务删除挂在该文档下的全部草稿、编辑记录与批注；
+`GET`/编辑等草稿接口此后一律 404，SQLite 中也读不到基线正文、插入文字
+或批注文字。
+
 ### 持久化
 
 包、逐篇改动、审阅人、批准与字段写入历史全部在 SQLite；重启后仍可继续
 审阅、上线与撤回已上线的包。
+
+## 协作草稿（离线局部改动 → 回门户合入）
+
+编辑在巡检现场离线记下的改动，回来时文档可能已被同事改过。协作草稿让
+编辑把**基于旧稿的局部修改**合入一份独立草稿，审阅者能看到批注仍指向
+哪段文字，同时草稿与文档现行版本、搜索完全隔离。
+
+### 开稿
+
+```http
+POST /drafts
+X-User: alice                     # 发起人
+{"doc_id": "d1", "editors": ["bob"], "reviewers": ["carol"]}
+```
+
+- 草稿从开稿时刻文档的**现行正文**复制一份基线；之后文档换版不会改动
+  草稿，草稿改稿也**不会**更新文档或进入搜索。
+- 名单开稿即固定：`editors`、`reviewers` 去重后保存，发起人**自动兼有**
+  编辑与审阅两种角色（即使未在名单里显式列出）。
+- 发起人此刻必须能读该文档（含受限资料的资格要求），否则 403；文档不
+  存在 404、已清除 409。
+- 返回 `rev_no: 0`、`body`（当前稿）、`participants` 与批注列表。
+
+### 参与者与读权
+
+- 参与者的**每一次**操作（读稿、读旧修订、编辑、批注、结清、关闭）都要
+  满足该文档**当时**的有效读权（普通读权 ∧ 受限资料资格）；失去读权即
+  403，恢复读权后恢复可用。名单外用户一律 403。
+- 编辑（`editor`）可改稿；审阅（`reviewer`）可添加批注并结清**自己**的
+  批注。结清他人的批注 403。
+- 只有发起人能在读权仍然有效时关闭草稿。关闭后对任何人（含发起人）都
+  按不存在处理（404）。
+
+### 编辑（局部替换 + 旧修订定位）
+
+```http
+POST /drafts/{id}/edits
+X-User: bob
+{"rev_no": 0, "request_id": "local-42", "start": 10, "end": 16, "text": "..."}
+```
+
+- 偏移按 **Unicode 码点**从 0 计数、**左闭右开**：`start == end` 为空范围
+  （插入），`text == ""` 为删除；两者不能同时为空。
+- 提交时可给出任意**当时开放的旧修订号**（`0 <= rev_no <= 当前 rev_no`）。
+  服务把该修订区间里的原字符换算成稳定字符身份，再在当前稿中查找：
+  - **非空选区**：只要这些原字符仍全部存在、且按原顺序**连续**，就按它们
+    **现在的位置**替换；
+  - **插入点**（空范围）：要求当时插入点的**左右邻居仍然相邻**，稿件
+    首尾以边界作为邻居。开头插入要求右邻居仍是首字符，结尾插入要求左
+    邻居仍是末字符，原稿为空时要求当前稿也为空。
+  - 无法定位 → **409 冲突**，正文与批注都不变，也不消费请求编号。
+- 重写相同文字也会产生**新的字符身份**，所以用旧修订选这些字符会冲突。
+- 每次成功编辑产生新修订（`rev_no` 自增 1），只保存本次插入的文字与
+  落点，**不复制全文**。
+- **幂等**：同一参与者在同一草稿内重送**已成功**的请求编号，返回原来的
+  结果修订号（`idempotent: true`）；同号但参数不同 → **409**。不同参与
+  者可用相同请求编号。
+
+```json
+{"draft_id":"...","request_id":"local-42","rev_no":3,
+ "basis_rev_no":0,
+ "submitted_range":{"start":10,"end":16},
+ "applied_range":{"start":12,"end":18},
+ "idempotent":false}
+```
+
+### 批注锚定与漂移
+
+```http
+POST /drafts/{id}/annotations
+X-User: carol
+{"rev_no": 1, "start": 4, "end": 9, "text": "这段需要复核"}
+```
+
+- 只允许审阅者、文字非空、范围非空且**仍能在当前稿定位**（定位规则与
+  非空编辑完全相同，可基于旧修订提交）。
+- `GET /drafts/{id}` 返回每条批注在当前稿中的**准确范围**：
+
+```json
+{"ann_id":"...","text":"...","basis_rev_no":1,"resolved":false,
+ "lost":false,"range":{"start":4,"end":9,"quote":"原选文字"}}
+```
+
+- 以后的编辑若让原字符**消失**或**不再连续**，该批注即**永久失去定位**：
+  `lost: true`、`range: null`，但讨论文字与结清状态保留；其余批注仍各
+  自显示当前稿的准确范围。
+- 结清批注（仅作者本人）只置 `resolved`，**不改变正文、不产生新修订**；
+  重复结清幂等。
+
+### 生命周期
+
+- 草稿修订号即成功编辑次数（初稿为 0）。`GET /drafts/{id}/revisions/{rev_no}`
+  可读取任一历史修订的正文；开放期间旧修订都可作为后续提交的依据。
+- 关闭后任何人都不能再访问该草稿（所有接口返回 404）。
+- 文档 `POST /documents/{id}/purge` 成功后，挂在该文档下的草稿（含已关闭
+  的）连同基线正文、编辑插入文字与批注文字**一并从存储删除**；新接口与
+  存储都读不出任何残留。
+
+### 持久化与并发
+
+- 草稿、参与者名单、每次成功编辑（含请求编号与落点）、批注与结清状态
+  全部在 SQLite，跨重启可用。完整正文由“基线 + 逐次编辑重放”确定性重建，
+  因此持久正文开销 = 一次基线 + 变更文本量，**不随修订数复制全文**
+  （几十万字的手册也只存一份基线）。
+- 所有操作（含读取）都在 `DB.txn()` 内完成，与文档换版、撤权、清除线性化；
+  并发编辑/批注/关闭的结果可按某个先后顺序解释。
+
+### 调用示例：开稿 → 旧修订局部编辑 → 批注 → 结清 → 关闭
+
+```bash
+# 1) alice 从现行正文开稿，指定编辑 bob、审阅 carol
+curl -s -X POST localhost:8000/drafts -H 'X-User: alice' \
+  -H 'content-type: application/json' \
+  -d '{"doc_id":"d1","editors":["bob"],"reviewers":["carol"]}'
+# => {"draft_id":"<did>","rev_no":0,"body":"...","participants":{...}}
+
+# 2) bob 用修订 0 的选区 [10,16) 替换为 "新版说明"（旧修订也能定位）
+curl -s -X POST localhost:8000/drafts/<did>/edits -H 'X-User: bob' \
+  -H 'content-type: application/json' \
+  -d '{"rev_no":0,"request_id":"r1","start":10,"end":16,"text":"新版说明"}'
+# => {"rev_no":1, "applied_range":{...}, "idempotent":false}
+
+# 3) carol 基于修订 1 选一段加批注
+curl -s -X POST localhost:8000/drafts/<did>/annotations -H 'X-User: carol' \
+  -H 'content-type: application/json' \
+  -d '{"rev_no":1,"start":4,"end":9,"text":"复核一下"}'
+# => {"ann_id":"<aid>","range":{"start":4,"end":9,"quote":"..."}, "lost":false}
+
+# 4) bob 再次改动使批注文字不再连续；carol 读稿看到 lost=true
+curl -s localhost:8000/drafts/<did> -H 'X-User: carol'
+# => {"rev_no":2, "annotations":[{"lost":true,"range":null,...}]}
+
+# 5) carol 结清自己的批注（不改正文、不增修订）
+curl -s -X POST localhost:8000/drafts/<did>/annotations/<aid>/resolve \
+  -H 'X-User: carol'
+
+# 6) 仅发起人关闭；之后任何人访问都是 404
+curl -s -X POST localhost:8000/drafts/<did>/close -H 'X-User: alice'
+```
 
 ## 检索实现
 - 子串大小写不敏感，按**重叠出现**计数（标题 + 正文）；
@@ -327,7 +477,13 @@ X-User: alice
   替换/清除导致的永久失效、不受影响签收保留、领证与重领同一编号、旧
   资格永久无效、受限资料"读权 ∧ 资格"、搜索与发布包中的资格判定、
   并发签收/领证/换版、跨重启；
-- `tests/test_chaos.py`：随机交错的清除-翻页压力与并发撤权补页不变量。
+- `tests/test_chaos.py`：随机交错的清除-翻页压力与并发撤权补页不变量；
+- `tests/test_drafts.py`：开稿名单与基线快照、码点区间插入/删除、旧修订
+  非连续/边界定位与冲突不变式、重写文字产生新字符、请求编号幂等与参数
+  不一致拒绝、参与者实时读权（含受限资料资格）、批注当前范围/失去定位
+  永久化/他人不可结清、仅发起人关闭与关闭后不可访问、草稿与文档/搜索
+  隔离、清除后接口与存储均不可读、跨重启、持久正文开销随变更量增长、
+  并发编辑/批注/关闭可按串行顺序解释。
 
 并发测试通过 `app.state.hooks` 中默认空操作的异步钩子
 （`before_holds_start` / `after_first_byte` / `between_items`）制造

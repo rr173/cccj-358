@@ -183,7 +183,6 @@ class DocumentService:
             "body": rev["body"],
             "purged": False,
         }
-
     async def grant(self, doc_id: str, users: Iterable[str]) -> int:
         if await self.db.get_document(doc_id) is None:
             raise KeyError(doc_id)
