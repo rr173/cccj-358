@@ -23,7 +23,15 @@ from pydantic import BaseModel, Field
 
 from .clock import ManualClock
 from .db import DB
-from .docs import DocumentService
+from .docs import FIELDS, DocumentService
+from .packages import (
+    PackageConflict,
+    PackageError,
+    PackageForbidden,
+    PackageInvalid,
+    PackageNotFound,
+    PackageService,
+)
 from .purge import HoldRegistry, PurgeTimeoutError, purge_document
 from .sessions import (
     InvalidCursor,
@@ -63,6 +71,24 @@ class SearchIn(BaseModel):
     page_size: int = 10
 
 
+class PackageDocIn(BaseModel):
+    doc_id: str
+    base_rev_id: str
+    reviewers: list[str] = Field(default_factory=list)
+    # 三个字段均可省略：只有显式给出的字段才纳入本包改动。
+    title: Optional[str] = None
+    body: Optional[str] = None
+    tags: Optional[list[str]] = None
+
+
+class PackageSubmitIn(BaseModel):
+    documents: list[PackageDocIn] = Field(default_factory=list)
+
+
+class ApproveIn(BaseModel):
+    doc_id: str
+
+
 def _require_user(x_user: Optional[str]) -> str:
     if not x_user:
         raise HTTPException(status_code=401, detail="X-User header required")
@@ -81,6 +107,9 @@ def create_app(db_path: str = ":memory:", ttl: float = 3600.0) -> FastAPI:
             app.state.db, app.state.clock, app.state.registry, ttl=ttl
         )
         app.state.docs = DocumentService(app.state.db, app.state.clock)
+        app.state.packages = PackageService(
+            app.state.db, app.state.clock, app.state.docs
+        )
         app.state.hooks = NoopHooks()
         app.state.purge_wait_timeout = 10.0
         # 重启后从持久化标记恢复"已清除"内存门闩
@@ -233,6 +262,75 @@ def create_app(db_path: str = ":memory:", ttl: float = 3600.0) -> FastAPI:
 
         # media_type 固定，首字节之前的异常仍可转为对应 HTTP 错误
         return StreamingResponse(generate(), media_type="application/json")
+
+    # ------------------------------------------------------------ 发布包 ----
+    def _package_error(exc: PackageError) -> HTTPException:
+        return HTTPException(status_code=exc.status, detail=exc.message)
+
+    @app.post("/packages")
+    async def submit_package(req: Request, payload: PackageSubmitIn,
+                             x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        documents = []
+        for item in payload.documents:
+            doc = item.model_dump()
+            # 以"字段是否出现在请求中"决定是否替换，而不是以值非空判断。
+            doc["provided"] = set(item.model_fields_set) & set(FIELDS)
+            documents.append(doc)
+        try:
+            return await s.packages.submit(user, documents)
+        except PackageError as exc:
+            raise _package_error(exc)
+
+    @app.get("/packages")
+    async def list_packages(req: Request,
+                            x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        return {"packages": await s.packages.list_for_user(user)}
+
+    @app.get("/packages/{package_id}")
+    async def get_package(req: Request, package_id: str,
+                          x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.packages.pending_view(package_id, user)
+        except PackageError as exc:
+            raise _package_error(exc)
+
+    @app.post("/packages/{package_id}/approve")
+    async def approve_doc(req: Request, package_id: str, payload: ApproveIn,
+                          x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.packages.approve(package_id, payload.doc_id, user)
+        except PackageError as exc:
+            raise _package_error(exc)
+
+    @app.post("/packages/{package_id}/publish")
+    async def publish_package(req: Request, package_id: str,
+                              x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            result = await s.packages.publish(package_id, user)
+        except PackageError as exc:
+            raise _package_error(exc)
+        # 上线后新搜索应看到整包效果；已开始的搜索沿用原快照，无需处理。
+        return result
+
+    @app.post("/packages/{package_id}/withdraw")
+    async def withdraw_package(req: Request, package_id: str,
+                               x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.packages.withdraw(package_id, user)
+        except PackageError as exc:
+            raise _package_error(exc)
 
     # ------------------------------------------------------ 会话生命周期 ----
     @app.delete("/search/sessions/{session_id}")

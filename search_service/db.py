@@ -91,6 +91,77 @@ CREATE TABLE IF NOT EXISTS purge_events (
     purge_id   TEXT NOT NULL,
     purged_at  REAL NOT NULL
 );
+
+-- ---------------------------------------------------------------- 发布包 ----
+-- 一个发布包要么处于 submitted（待审）、published（已上线）或 withdrawn
+-- （已撤回）。状态只前进，重送已成功上线/撤回请求是幂等的。
+CREATE TABLE IF NOT EXISTS packages (
+    package_id   TEXT PRIMARY KEY,
+    submitter    TEXT NOT NULL,
+    state        TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    published_at REAL,
+    withdrawn_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_packages_submitter ON packages(submitter);
+
+-- 每个包逐篇的固定改动。replace_* 区分"省略"与"替换为空值"：
+-- replace_title=0 表示标题不纳入本包改动。
+-- snap_* 保存提交时刻被替换字段的现值，供上线时逐篇比较。
+CREATE TABLE IF NOT EXISTS package_docs (
+    package_id      TEXT NOT NULL,
+    doc_id          TEXT NOT NULL,
+    base_rev_id     TEXT NOT NULL,
+    replace_title   INTEGER NOT NULL DEFAULT 0,
+    replace_body    INTEGER NOT NULL DEFAULT 0,
+    replace_tags    INTEGER NOT NULL DEFAULT 0,
+    new_title       TEXT,
+    new_body        TEXT,
+    new_tags_json   TEXT,
+    snap_title      TEXT,
+    snap_body       TEXT,
+    snap_tags_json  TEXT,
+    publish_rev_id  TEXT,
+    withdraw_rev_id TEXT,
+    PRIMARY KEY(package_id, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_package_docs_doc ON package_docs(doc_id);
+
+CREATE TABLE IF NOT EXISTS package_reviewers (
+    package_id TEXT NOT NULL,
+    doc_id     TEXT NOT NULL,
+    user       TEXT NOT NULL,
+    PRIMARY KEY(package_id, doc_id, user)
+);
+CREATE INDEX IF NOT EXISTS idx_package_reviewers_user ON package_reviewers(user);
+
+CREATE TABLE IF NOT EXISTS package_approvals (
+    package_id  TEXT NOT NULL,
+    doc_id      TEXT NOT NULL,
+    user        TEXT NOT NULL,
+    approved_at REAL NOT NULL,
+    PRIMARY KEY(package_id, doc_id, user)
+);
+
+-- 逐字段的写入事件日志。每次普通文档写入为三个字段各记一条；发布包上线
+-- 只为被替换的字段记事件。source_kind 取 document（普通写入）或 package
+-- （包上线）；撤回回退的那笔写入会沿用被恢复事件的来源标记，使"最后一笔
+-- 写入来自谁"的链条可追踪。序号最大的有效事件即该字段现值的最后一笔写入；
+-- 撤回一个包即把该包的事件置为无效，再恢复到最近一笔仍有效的写入。
+-- value 对 tags 存 JSON 数组，对 title/body 存原文。清除文档时把
+-- value 置 NULL 并置 effective=0（不再保留任何可用于撤回的旧内容）。
+CREATE TABLE IF NOT EXISTS field_events (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id      TEXT NOT NULL,
+    field       TEXT NOT NULL,
+    value       TEXT,
+    source_kind TEXT NOT NULL,
+    package_id  TEXT,
+    effective   INTEGER NOT NULL DEFAULT 1,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_field_events_doc ON field_events(doc_id, field, effective, seq);
+CREATE INDEX IF NOT EXISTS idx_field_events_package ON field_events(package_id);
 """
 
 
@@ -321,6 +392,165 @@ class DB:
             "DELETE FROM session_candidates WHERE session_id=?", (session_id,)
         )
         await c.execute("DELETE FROM sessions WHERE session_id=?", (session_id,))
+
+    # ---- 发布包 -----------------------------------------------------------
+    async def insert_package(
+        self, c: aiosqlite.Connection, package_id: str, submitter: str,
+        now: float,
+    ) -> None:
+        await c.execute(
+            "INSERT INTO packages(package_id, submitter, state, created_at)"
+            " VALUES(?,?, 'submitted', ?)",
+            (package_id, submitter, now),
+        )
+
+    async def insert_package_doc(
+        self, c: aiosqlite.Connection, package_id: str, doc_id: str,
+        base_rev_id: str, replace: dict[str, bool],
+        new: dict[str, Optional[str]],
+        snapshot: dict[str, Optional[str]],
+    ) -> None:
+        await c.execute(
+            "INSERT INTO package_docs(package_id, doc_id, base_rev_id,"
+            " replace_title, replace_body, replace_tags,"
+            " new_title, new_body, new_tags_json,"
+            " snap_title, snap_body, snap_tags_json)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                package_id, doc_id, base_rev_id,
+                int(replace["title"]), int(replace["body"]), int(replace["tags"]),
+                new["new_title"], new["new_body"], new["new_tags_json"],
+                snapshot["snap_title"], snapshot["snap_body"],
+                snapshot["snap_tags_json"],
+            ),
+        )
+
+    async def insert_package_reviewers(
+        self, c: aiosqlite.Connection, package_id: str, doc_id: str,
+        users: Iterable[str],
+    ) -> None:
+        await c.executemany(
+            "INSERT INTO package_reviewers(package_id, doc_id, user) VALUES(?,?,?)",
+            [(package_id, doc_id, u) for u in dict.fromkeys(users)],
+        )
+
+    async def get_package(self, package_id: str) -> Optional[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT * FROM packages WHERE package_id=?", (package_id,)
+        )
+        return await cur.fetchone()
+
+    async def get_package_docs(self, package_id: str) -> list[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT * FROM package_docs WHERE package_id=? ORDER BY doc_id",
+            (package_id,),
+        )
+        return list(await cur.fetchall())
+
+    async def get_package_doc(
+        self, package_id: str, doc_id: str
+    ) -> Optional[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT * FROM package_docs WHERE package_id=? AND doc_id=?",
+            (package_id, doc_id),
+        )
+        return await cur.fetchone()
+
+    async def list_packages_for_reviewer(
+        self, user: str
+    ) -> list[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT DISTINCT p.* FROM packages p JOIN package_reviewers r "
+            "ON r.package_id=p.package_id WHERE r.user=? "
+            "ORDER BY p.created_at, p.package_id",
+            (user,),
+        )
+        return list(await cur.fetchall())
+
+    async def package_reviewers(
+        self, package_id: str, doc_id: str
+    ) -> set[str]:
+        cur = await self.conn.execute(
+            "SELECT user FROM package_reviewers WHERE package_id=? AND doc_id=?",
+            (package_id, doc_id),
+        )
+        return {r["user"] for r in await cur.fetchall()}
+
+    async def package_approvers(
+        self, package_id: str, doc_id: str
+    ) -> set[str]:
+        cur = await self.conn.execute(
+            "SELECT user FROM package_approvals WHERE package_id=? AND doc_id=?",
+            (package_id, doc_id),
+        )
+        return {r["user"] for r in await cur.fetchall()}
+
+    async def add_package_approval(
+        self, c: aiosqlite.Connection, package_id: str, doc_id: str,
+        user: str, now: float,
+    ) -> None:
+        await c.execute(
+            "INSERT INTO package_approvals(package_id, doc_id, user, approved_at)"
+            " VALUES(?,?,?,?) ON CONFLICT(package_id, doc_id, user)"
+            " DO UPDATE SET approved_at=excluded.approved_at",
+            (package_id, doc_id, user, now),
+        )
+
+    async def set_package_state(
+        self, c: aiosqlite.Connection, package_id: str, state: str,
+        *, published_at: Optional[float] = None,
+        withdrawn_at: Optional[float] = None,
+    ) -> None:
+        await c.execute(
+            "UPDATE packages SET state=?,"
+            " published_at=COALESCE(?, published_at),"
+            " withdrawn_at=COALESCE(?, withdrawn_at) WHERE package_id=?",
+            (state, published_at, withdrawn_at, package_id),
+        )
+
+    # ---- 字段事件 ---------------------------------------------------------
+    async def append_field_event(
+        self, c: aiosqlite.Connection, doc_id: str, field: str,
+        value: Optional[str], source_kind: str, now: float,
+        *, package_id: Optional[str] = None, effective: bool = True,
+    ) -> None:
+        await c.execute(
+            "INSERT INTO field_events(doc_id, field, value, source_kind,"
+            " package_id, effective, created_at) VALUES(?,?,?,?,?,?,?)",
+            (doc_id, field, value, source_kind, package_id,
+             int(effective), now),
+        )
+
+    async def invalidate_package_events_for_field(
+        self, c: aiosqlite.Connection, package_id: str, doc_id: str,
+        field: str,
+    ) -> int:
+        cur = await c.execute(
+            "UPDATE field_events SET effective=0 "
+            "WHERE package_id=? AND doc_id=? AND field=? AND effective=1",
+            (package_id, doc_id, field),
+        )
+        return cur.rowcount
+
+    async def latest_effective_event(
+        self, doc_id: str, field: str
+    ) -> Optional[aiosqlite.Row]:
+        """字段现值对应的最后一笔有效写入事件。"""
+        cur = await self.conn.execute(
+            "SELECT * FROM field_events WHERE doc_id=? AND field=? AND effective=1 "
+            "ORDER BY seq DESC LIMIT 1",
+            (doc_id, field),
+        )
+        return await cur.fetchone()
+
+    async def blank_field_events(
+        self, c: aiosqlite.Connection, doc_id: str
+    ) -> None:
+        """清除文档：抹掉事件里的旧值并全部置为无效，不再可用于撤回。"""
+        await c.execute(
+            "UPDATE field_events SET value=NULL, effective=0 WHERE doc_id=?",
+            (doc_id,),
+        )
 
     # ---- 清除 -------------------------------------------------------------
     async def get_purge(self, doc_id: str) -> Optional[aiosqlite.Row]:

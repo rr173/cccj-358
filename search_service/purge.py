@@ -192,6 +192,22 @@ async def purge_document(
                     (doc_id,),
                 )
                 await db.delete_trigrams_for_doc(c, doc_id)
+                # 新功能的存储同样不能再读到该篇正文/旧值：抹掉字段事件里的
+                # 值并全部置为无效（撤回时不再有可恢复的旧内容），同时丢弃
+                # 该篇的待审值与审阅/批准记录。
+                await db.blank_field_events(c, doc_id)
+                await c.execute(
+                    "UPDATE package_docs SET new_title=NULL, new_body=NULL,"
+                    " new_tags_json=NULL, snap_title=NULL, snap_body=NULL,"
+                    " snap_tags_json=NULL WHERE doc_id=?",
+                    (doc_id,),
+                )
+                await c.execute(
+                    "DELETE FROM package_reviewers WHERE doc_id=?", (doc_id,)
+                )
+                await c.execute(
+                    "DELETE FROM package_approvals WHERE doc_id=?", (doc_id,)
+                )
         except BaseException:
             # 超时等失败路径：字节未动，撤销门闩，允许客户端重试。
             await registry.cancel_purge(doc_id)

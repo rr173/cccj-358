@@ -7,11 +7,18 @@
 from __future__ import annotations
 
 import json
-from typing import Iterable, Optional
+from typing import Any, Iterable, Optional
 
 from .clock import ManualClock
 from .db import DB, new_id
 from .indexing import trigrams
+
+FIELDS = ("title", "body", "tags")
+_FIELD_COLUMN = {"title": "title", "body": "body", "tags": "tags_json"}
+
+
+def journal_value(field: str, value: Any) -> str:
+    return json.dumps(value) if field == "tags" else value
 
 
 class DocumentService:
@@ -56,8 +63,84 @@ class DocumentService:
                 )
             if readers is not None:
                 await self.db.replace_readers(c, doc_id, readers, now)
+            # 普通写入每次都为三个字段提供现值：逐字段记一条日志事件，
+            # 使发布包撤回能"保留后来写入的值"并正确回退到有效历史。
+            for field, value in (
+                ("title", title), ("body", body), ("tags", tags)
+            ):
+                await self.db.append_field_event(
+                    c, doc_id, field, journal_value(field, value),
+                    "document", now,
+                )
 
         return {"doc_id": doc_id, "rev_id": rev_id, "rev_no": rev_no}
+
+    async def set_doc_fields_in_txn(
+        self, c: Any, doc_id: str, values: dict[str, Any], now: float,
+        *, package_id: Optional[str],
+        source_kind: str = "package",
+        provenance: Optional[dict[str, tuple[str, Optional[str]]]] = None,
+    ) -> str:
+        """在调用方的写事务内，把指定字段替换成新值并生成新修订。
+
+        ``values`` 只包含要替换的字段（title/body/tags）。未给出的字段沿用
+        上线当时当前修订的值。同一事务内完成快照比较、修订插入、现行指针
+        更新与 trigram 替换，因此上线要么整包可见，要么完全不可见。
+
+        ``provenance`` 可按字段覆盖写入事件的来源（``(source_kind,
+        package_id)``）：撤回回退时用被恢复事件的来源标记新写入，使"最后
+        一笔有效写入来自哪个写者"的链条保持可追踪。
+        """
+        doc = await c.execute(
+            "SELECT * FROM documents WHERE doc_id=?", (doc_id,)
+        )
+        doc = await doc.fetchone()
+        if doc is None:
+            raise KeyError(doc_id)
+        cur = await c.execute(
+            "SELECT * FROM revisions WHERE rev_id=?", (doc["current_rev_id"],)
+        )
+        cur_rev = await cur.fetchone()
+        if cur_rev is None:
+            raise ValueError("document has no current revision")
+
+        def take(field: str) -> Any:
+            if field in values:
+                return values[field]
+            if field == "tags":
+                return json.loads(cur_rev["tags_json"] or "[]")
+            return cur_rev[_FIELD_COLUMN[field]]
+
+        new_vals = {"title": take("title"), "body": take("body"),
+                    "tags": take("tags")}
+        rev_id = new_id()
+        rev_no = await self.db.next_rev_no(doc_id)
+        grams = trigrams(f"{new_vals['title'] or ''}\n{new_vals['body'] or ''}")
+        await c.execute(
+            "INSERT INTO revisions(rev_id, doc_id, rev_no, title, tags_json,"
+            " body, purged, created_at) VALUES(?,?,?,?,?,?,0,?)",
+            (rev_id, doc_id, rev_no, new_vals["title"],
+             json.dumps(new_vals["tags"]), new_vals["body"], now),
+        )
+        await self.db.add_trigrams(c, rev_id, grams)
+        await c.execute(
+            "UPDATE documents SET current_rev_id=?, updated_at=? WHERE doc_id=?",
+            (rev_id, now, doc_id),
+        )
+        # 被替换的字段各记一条显式写入事件；未替换字段没有写入，沿用的
+        # 值不作为写入参与撤回判断（普通写入三个字段都记事件）。
+        for field in FIELDS:
+            if field not in values:
+                continue
+            kind, pid = (
+                provenance[field] if provenance and field in provenance
+                else (source_kind, package_id)
+            )
+            await self.db.append_field_event(
+                c, doc_id, field, journal_value(field, new_vals[field]),
+                kind, now, package_id=pid,
+            )
+        return rev_id
 
     async def get_doc(self, doc_id: str, user: str) -> Optional[dict]:
         doc = await self.db.get_document(doc_id)
