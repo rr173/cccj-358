@@ -12,6 +12,7 @@ from typing import Any, Iterable, Optional
 from .clock import ManualClock
 from .db import DB, new_id
 from .indexing import trigrams
+from .training import invalidate_on_revision_change
 
 FIELDS = ("title", "body", "tags")
 _FIELD_COLUMN = {"title": "title", "body": "body", "tags": "tags_json"}
@@ -61,8 +62,23 @@ class DocumentService:
                     "UPDATE documents SET current_rev_id=?, updated_at=? WHERE doc_id=?",
                     (rev_id, now, doc_id),
                 )
+                # 现行修订更换：签到旧修订上的签收全部永久失效（同一事务）。
+                await invalidate_on_revision_change(
+                    self.db, c, doc_id, rev_id, now
+                )
             if readers is not None:
-                await self.db.replace_readers(c, doc_id, readers, now)
+                async def _on_removed(
+                    conn: Any, removed_doc_id: str, user: str, when: float
+                ) -> None:
+                    # 整组替换中失去读权的用户：其在该文档上的签收永久失效。
+                    await self.db.invalidate_acks_for_reader(
+                        conn, removed_doc_id, user, when,
+                        "reader lost access on replace",
+                    )
+
+                await self.db.replace_readers(
+                    c, doc_id, readers, now, on_removed=_on_removed
+                )
             # 普通写入每次都为三个字段提供现值：逐字段记一条日志事件，
             # 使发布包撤回能"保留后来写入的值"并正确回退到有效历史。
             for field, value in (
@@ -127,6 +143,8 @@ class DocumentService:
             "UPDATE documents SET current_rev_id=?, updated_at=? WHERE doc_id=?",
             (rev_id, now, doc_id),
         )
+        # 发布包上线同样更换现行修订：旧修订上的签收永久失效。
+        await invalidate_on_revision_change(self.db, c, doc_id, rev_id, now)
         # 被替换的字段各记一条显式写入事件；未替换字段没有写入，沿用的
         # 值不作为写入参与撤回判断（普通写入三个字段都记事件）。
         for field in FIELDS:
@@ -146,7 +164,8 @@ class DocumentService:
         doc = await self.db.get_document(doc_id)
         if doc is None:
             return None
-        if not await self.db.can_read(doc_id, user):
+        # 普通读权 ∧（受限资料还须持有对应课程的当前有效资格）。
+        if not await self.db.can_access(doc_id, user):
             return None
         rev = await self.db.get_revision(doc["current_rev_id"])
         if rev is None or rev["purged"]:
@@ -173,4 +192,14 @@ class DocumentService:
     async def revoke(self, doc_id: str, users: Iterable[str]) -> int:
         if await self.db.get_document(doc_id) is None:
             raise KeyError(doc_id)
-        return await self.db.revoke(doc_id, users)
+        now = self.clock.time()
+
+        async def _on_revoked(
+            c: Any, doc_id_: str, user: str
+        ) -> None:
+            # 失去读权：该学员在该文档上的签收永久失效（同一事务）。
+            await self.db.invalidate_acks_for_reader(
+                c, doc_id_, user, now, "reader lost access"
+            )
+
+        return await self.db.revoke(doc_id, users, on_revoked=_on_revoked)

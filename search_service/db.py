@@ -162,6 +162,95 @@ CREATE TABLE IF NOT EXISTS field_events (
 );
 CREATE INDEX IF NOT EXISTS idx_field_events_doc ON field_events(doc_id, field, effective, seq);
 CREATE INDEX IF NOT EXISTS idx_field_events_package ON field_events(package_id);
+
+-- ---------------------------------------------------------------- 培训 ----
+-- 课程一经开设，学员名单、必修手册与受限资料即固定（没有修改接口）。
+-- restricted_doc_id 指向该课程解锁的"受限资料"；同一份资料可被多门课程解锁。
+CREATE TABLE IF NOT EXISTS training_courses (
+    course_id         TEXT PRIMARY KEY,
+    created_by        TEXT NOT NULL,
+    restricted_doc_id TEXT NOT NULL,
+    created_at        REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_training_courses_restricted
+    ON training_courses(restricted_doc_id);
+
+CREATE TABLE IF NOT EXISTS training_course_students (
+    course_id TEXT NOT NULL,
+    "user"    TEXT NOT NULL,
+    PRIMARY KEY(course_id, "user")
+);
+CREATE INDEX IF NOT EXISTS idx_training_students_user
+    ON training_course_students("user");
+
+CREATE TABLE IF NOT EXISTS training_course_manuals (
+    course_id TEXT NOT NULL,
+    doc_id    TEXT NOT NULL,
+    position  INTEGER NOT NULL,
+    PRIMARY KEY(course_id, doc_id)
+);
+CREATE INDEX IF NOT EXISTS idx_training_manuals_doc
+    ON training_course_manuals(doc_id);
+
+-- 签收一旦失效就永久失效（invalidated=1），重新签收会插入新行；因此
+-- "恢复读权"或"相同内容再次成为现行修订"都不会让旧签收复活。
+CREATE TABLE IF NOT EXISTS training_acknowledgements (
+    ack_id             TEXT PRIMARY KEY,
+    course_id          TEXT NOT NULL,
+    doc_id             TEXT NOT NULL,
+    "user"             TEXT NOT NULL,
+    rev_id             TEXT NOT NULL,
+    signed_at          REAL NOT NULL,
+    invalidated        INTEGER NOT NULL DEFAULT 0,
+    invalidated_at     REAL,
+    invalidated_reason TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_training_acks_lookup
+    ON training_acknowledgements(course_id, doc_id, "user", invalidated);
+CREATE INDEX IF NOT EXISTS idx_training_acks_doc
+    ON training_acknowledgements(doc_id, invalidated);
+CREATE INDEX IF NOT EXISTS idx_training_acks_user
+    ON training_acknowledgements("user");
+-- 同一（课程、手册、学员）至多一条有效签收；竞争签收由唯一索引兜底。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_training_acks_active
+    ON training_acknowledgements(course_id, doc_id, "user")
+    WHERE invalidated=0;
+
+-- 资格编号不可复用：有效资格由"其引用的全部签收仍有效"动态判定。
+-- 任何一份签收永久失效后，引用它的资格也永久无效（即使之后补签）。
+CREATE TABLE IF NOT EXISTS training_qualifications (
+    qual_id   TEXT PRIMARY KEY,
+    course_id TEXT NOT NULL,
+    "user"    TEXT NOT NULL,
+    issued_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_training_quals_lookup
+    ON training_qualifications(course_id, "user");
+CREATE INDEX IF NOT EXISTS idx_training_quals_user
+    ON training_qualifications("user");
+
+CREATE TABLE IF NOT EXISTS training_qualification_acks (
+    qual_id TEXT NOT NULL,
+    ack_id  TEXT NOT NULL,
+    PRIMARY KEY(qual_id, ack_id)
+);
+CREATE INDEX IF NOT EXISTS idx_training_qual_acks_ack
+    ON training_qualification_acks(ack_id);
+"""
+
+
+# 资格有效性：引用的签收集合非空，且其中没有任何一份被永久置为失效。
+# 以 ``q`` 为 training_qualifications 的别名。
+QUALIFICATION_VALID_SQL = """
+    NOT EXISTS (
+        SELECT 1 FROM training_qualification_acks qa
+        JOIN training_acknowledgements a ON a.ack_id = qa.ack_id
+        WHERE qa.qual_id = q.qual_id AND a.invalidated = 1
+    )
+    AND EXISTS (
+        SELECT 1 FROM training_qualification_acks qa
+        WHERE qa.qual_id = q.qual_id
+    )
 """
 
 
@@ -256,12 +345,21 @@ class DB:
 
     async def replace_readers(
         self, c: aiosqlite.Connection, doc_id: str,
-        users: Iterable[str], now: float,
+        users: Iterable[str], now: float, on_removed: Optional[Any] = None,
     ) -> None:
+        """整组替换读权。被移出集合的用户在同一事务内通知 ``on_removed``。"""
+        new_users = set(dict.fromkeys(users))
+        cur = await c.execute(
+            "SELECT user FROM readers WHERE doc_id=?", (doc_id,)
+        )
+        removed = {row["user"] for row in await cur.fetchall()} - new_users
         await c.execute("DELETE FROM readers WHERE doc_id=?", (doc_id,))
+        if on_removed is not None:
+            for u in sorted(removed):
+                await on_removed(c, doc_id, u, now)
         await c.executemany(
             "INSERT INTO readers(doc_id, user, granted_at) VALUES(?, ?, ?)",
-            [(doc_id, u, now) for u in dict.fromkeys(users)],
+            [(doc_id, u, now) for u in new_users],
         )
 
     async def grant(self, doc_id: str, users: Iterable[str], now: float) -> int:
@@ -276,7 +374,10 @@ class DB:
                 n += 1
             return n
 
-    async def revoke(self, doc_id: str, users: Iterable[str]) -> int:
+    async def revoke(
+        self, doc_id: str, users: Iterable[str],
+        on_revoked: Optional[Any] = None,
+    ) -> int:
         async with self.txn() as c:
             n = 0
             for u in users:
@@ -284,6 +385,10 @@ class DB:
                     "DELETE FROM readers WHERE doc_id=? AND user=?", (doc_id, u)
                 )
                 n += cur.rowcount
+                # 撤权与签收失效在同一写事务内：之后发起的读取/领证请求
+                # 不可能观察到"已无权但签收仍有效"的中间状态。
+                if cur.rowcount and on_revoked is not None:
+                    await on_revoked(c, doc_id, u)
             return n
 
     async def can_read(self, doc_id: str, user: str) -> bool:
@@ -299,6 +404,210 @@ class DB:
             "SELECT doc_id FROM readers WHERE user=?", (user,)
         )
         return {row["doc_id"] for row in await cur.fetchall()}
+
+    # ---- 培训：查询 -------------------------------------------------------
+    @staticmethod
+    def _qual_valid_sql(alias: str = "q") -> str:
+        return QUALIFICATION_VALID_SQL.replace("q.qual_id", f"{alias}.qual_id")
+
+    async def has_valid_qualification_for_doc(
+        self, doc_id: str, user: str, c: Any = None
+    ) -> bool:
+        conn = self.conn if c is None else c
+        cur = await conn.execute(
+            "SELECT 1 FROM training_qualifications q "
+            "JOIN training_courses tc ON tc.course_id = q.course_id "
+            f"WHERE tc.restricted_doc_id = ? AND q.\"user\" = ? AND ("
+            + self._qual_valid_sql("q") + ") LIMIT 1",
+            (doc_id, user),
+        )
+        return await cur.fetchone() is not None
+
+    async def restricted_doc_ids(self) -> set[str]:
+        cur = await self.conn.execute(
+            "SELECT DISTINCT restricted_doc_id FROM training_courses"
+        )
+        return {row["restricted_doc_id"] for row in await cur.fetchall()}
+
+    async def can_access(self, doc_id: str, user: str, c: Any = None) -> bool:
+        """普通读权 ∧（非受限资料 ∨ 持有对应课程的当前有效资格）。
+
+        受限资料不能只靠资格读取——普通读权始终必需；资格也不能替代
+        普通授权。非受限文档的判定与原来完全一致。
+        """
+        conn = self.conn if c is None else c
+        cur = await conn.execute(
+            "SELECT 1 FROM readers WHERE doc_id=? AND user=? LIMIT 1",
+            (doc_id, user),
+        )
+        if await cur.fetchone() is None:
+            return False
+        cur = await conn.execute(
+            "SELECT 1 FROM training_courses WHERE restricted_doc_id=? LIMIT 1",
+            (doc_id,),
+        )
+        if await cur.fetchone() is None:
+            return True
+        return await self.has_valid_qualification_for_doc(doc_id, user, c)
+
+    async def accessible_docs(self, user: str) -> set[str]:
+        """``readable_docs`` 之上叠加受限资料的资格要求。"""
+        readable = await self.readable_docs(user)
+        restricted = await self.restricted_doc_ids()
+        if not restricted:
+            return readable
+        allowed = readable - restricted
+        for doc_id in readable & restricted:
+            if await self.has_valid_qualification_for_doc(doc_id, user):
+                allowed.add(doc_id)
+        return allowed
+
+    # ---- 培训：课程与名单 -------------------------------------------------
+    async def get_course(self, course_id: str) -> Optional[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT * FROM training_courses WHERE course_id=?", (course_id,)
+        )
+        return await cur.fetchone()
+
+    async def list_course_students(self, course_id: str) -> set[str]:
+        cur = await self.conn.execute(
+            'SELECT "user" FROM training_course_students WHERE course_id=?',
+            (course_id,),
+        )
+        return {row["user"] for row in await cur.fetchall()}
+
+    async def list_course_manuals(self, course_id: str) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT doc_id FROM training_course_manuals WHERE course_id=? "
+            "ORDER BY position",
+            (course_id,),
+        )
+        return [row["doc_id"] for row in await cur.fetchall()]
+
+    async def courses_for_user(self, user: str) -> list[int | str]:
+        cur = await self.conn.execute(
+            'SELECT course_id FROM training_course_students '
+            'WHERE "user"=? ORDER BY course_id',
+            (user,),
+        )
+        return [row["course_id"] for row in await cur.fetchall()]
+
+    async def courses_for_restricted_doc(self, doc_id: str) -> list[str]:
+        cur = await self.conn.execute(
+            "SELECT course_id FROM training_courses WHERE restricted_doc_id=? "
+            "ORDER BY course_id",
+            (doc_id,),
+        )
+        return [row["course_id"] for row in await cur.fetchall()]
+
+    # ---- 培训：签收与资格 -------------------------------------------------
+    async def list_active_acks(
+        self, course_id: str, user: str
+    ) -> list[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            'SELECT * FROM training_acknowledgements WHERE course_id=? '
+            'AND "user"=? AND invalidated=0 ORDER BY doc_id',
+            (course_id, user),
+        )
+        return list(await cur.fetchall())
+
+    async def list_active_qualifications(
+        self, course_id: str, user: str
+    ) -> list[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            'SELECT q.* FROM training_qualifications q '
+            'WHERE q.course_id=? AND q."user"=? AND ('
+            + self._qual_valid_sql("q") + ") ORDER BY q.issued_at, q.qual_id",
+            (course_id, user),
+        )
+        return list(await cur.fetchall())
+
+    async def get_active_ack_for_doc(
+        self, c: aiosqlite.Connection, course_id: str, doc_id: str, user: str
+    ) -> Optional[aiosqlite.Row]:
+        cur = await c.execute(
+            "SELECT * FROM training_acknowledgements WHERE course_id=? "
+            'AND doc_id=? AND "user"=? AND invalidated=0',
+            (course_id, doc_id, user),
+        )
+        return await cur.fetchone()
+
+    async def get_active_qualification(
+        self, c: aiosqlite.Connection, course_id: str, user: str
+    ) -> Optional[aiosqlite.Row]:
+        cur = await c.execute(
+            'SELECT q.* FROM training_qualifications q '
+            'WHERE q.course_id=? AND q."user"=? AND ('
+            + self._qual_valid_sql("q") + ") ORDER BY q.issued_at LIMIT 1",
+            (course_id, user),
+        )
+        return await cur.fetchone()
+
+    async def get_qualification(
+        self, qual_id: str
+    ) -> Optional[aiosqlite.Row]:
+        cur = await self.conn.execute(
+            "SELECT * FROM training_qualifications WHERE qual_id=?",
+            (qual_id,),
+        )
+        return await cur.fetchone()
+
+    async def qualification_is_valid(self, qual_id: str) -> bool:
+        cur = await self.conn.execute(
+            "SELECT 1 FROM training_qualifications q WHERE q.qual_id=? AND ("
+            + self._qual_valid_sql("q") + ") LIMIT 1",
+            (qual_id,),
+        )
+        return await cur.fetchone() is not None
+
+    async def qualification_ack_ids(self, qual_id: str) -> set[str]:
+        cur = await self.conn.execute(
+            "SELECT ack_id FROM training_qualification_acks WHERE qual_id=?",
+            (qual_id,),
+        )
+        return {row["ack_id"] for row in await cur.fetchall()}
+
+    # ---- 培训：签收失效 ---------------------------------------------------
+    # 失效只写 invalidated=1，行保留在库中；失效的签收不再能支撑任何资格，
+    # 重新签收插入新行，资格只能重新领取且编号不会复用。
+    @staticmethod
+    async def _invalidate_where(
+        c: aiosqlite.Connection, where: str, args: tuple, now: float,
+        reason: str,
+    ) -> int:
+        cur = await c.execute(
+            "UPDATE training_acknowledgements SET invalidated=1,"
+            " invalidated_at=?, invalidated_reason=? "
+            f"WHERE invalidated=0 AND ({where})",
+            (now, reason, *args),
+        )
+        return cur.rowcount
+
+    async def invalidate_acks_not_for_rev(
+        self, c: aiosqlite.Connection, doc_id: str, rev_id: str,
+        now: float, reason: str,
+    ) -> int:
+        """现行修订更换：所有不是签在这份现行修订上的签收永久失效。"""
+        return await self._invalidate_where(
+            c, "doc_id=? AND rev_id!=?", (doc_id, rev_id), now, reason
+        )
+
+    async def invalidate_acks_for_reader(
+        self, c: aiosqlite.Connection, doc_id: str, user: str,
+        now: float, reason: str,
+    ) -> int:
+        """该学员失去该文档读权：其在该文档上的全部有效签收永久失效。"""
+        return await self._invalidate_where(
+            c, 'doc_id=? AND "user"=?', (doc_id, user), now, reason
+        )
+
+    async def invalidate_acks_for_doc(
+        self, c: aiosqlite.Connection, doc_id: str, now: float, reason: str,
+    ) -> int:
+        """文档被彻底清除：所有涉及该文档的签收永久失效。"""
+        return await self._invalidate_where(
+            c, "doc_id=?", (doc_id,), now, reason
+        )
 
     # ---- trigram ---------------------------------------------------------
     async def add_trigrams(

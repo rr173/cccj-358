@@ -7,11 +7,13 @@ Python 3.11 + FastAPI + SQLite（aiosqlite）实现的带快照语义、游标�
 
 ```bash
 pip install fastapi aiosqlite httpx uvicorn pydantic
-python -m search_service --db ./portal.db --port 8000
-pytest          # 50 个测试（含并发、断连、重启恢复、随机交错压力）
+python -m search_service --db ./portal.db --port 8000 --training-admin trainadmin
+pytest          # 78 个测试（含并发、断连、重启恢复、随机交错压力、培训签收）
 ```
 
 所有请求用 `X-User` 头标识调用者（演示用，生产应换成认证令牌）。
+`--training-admin` 是部署配置指定的培训管理员身份；不配置时没有任何人
+能通过培训管理接口（失败关闭）。
 
 ## HTTP 接口
 
@@ -33,6 +35,12 @@ pytest          # 50 个测试（含并发、断连、重启恢复、随机交�
 | POST | `/packages/{id}/withdraw` | 提交者撤回已上线的包 |
 | POST | `/admin/clock/advance` | 推进可控时钟（`{"seconds": n}`），顺带过期回收 |
 | POST | `/admin/sweep` | 显式过期回收 |
+| POST | `/admin/training/courses` | 培训管理员开设课程（名单、必修手册、受限资料） |
+| GET | `/training/courses` | 我参与（学员/管理员）的课程与进度 |
+| GET | `/training/courses/{id}` | 课程概况（管理员额外看到学员名单） |
+| GET | `/training/courses/{id}/progress` | 学员签收进度与当前资格 |
+| POST | `/training/courses/{id}/acknowledgements` | 学员签收手册（`{"doc_id", "rev_id"}`） |
+| POST | `/training/courses/{id}/qualification` | 领取（或重领仍有效的）资格编号 |
 
 ## 关键语义如何落地
 
@@ -88,7 +96,136 @@ pytest          # 50 个测试（含并发、断连、重启恢复、随机交�
 
 除在读租约（进程死亡即意味着响应终止，无需持久化）外，全部状态都在
 SQLite：文档/修订、读权、trigram 索引、会话/候选、游标 HMAC 密钥、
-清除标记。重启后旧会话、旧游标、旧修订文本、清除状态全部可恢复。
+清除标记、课程/名单/签收/资格。重启后旧会话、旧游标、旧修订文本、
+清除状态、培训进度与资格全部可恢复。
+
+## 培训签收与资格核发
+
+操作员必须先完成手册培训，才能阅读实操资料（受限资料）。
+
+### 课程
+
+部署配置（`--training-admin`）指定唯一的培训管理员。管理员开课时指定：
+
+- 学员名单（至少一人）；
+- 一份或多份必修手册；
+- 一份受限资料。
+
+```http
+POST /admin/training/courses
+X-User: trainadmin
+{"students": ["alice", "bob"], "manuals": ["m1", "m2"],
+ "restricted_doc_id": "ops"}
+```
+
+- 手册与受限资料都必须是**已存在且未清除**的文档（不存在 404，已清除
+  409）；开课后名单与资料固定，没有修改接口。
+- 同一文档不得兼任两种角色（本课程内，以及**跨课程**）：任何一门课的
+  手册不能是任何一门课的受限资料，反之亦然。
+- 同一份受限资料可以由多门课程解锁；持有其中任意一门的有效资格即可读取。
+
+### 签收
+
+```http
+POST /training/courses/{course_id}/acknowledgements
+X-User: alice
+{"doc_id": "m1", "rev_id": "<alice 此刻读到的现行修订>"}
+```
+
+- 只有名单内的学员能签收与领证（其他用户 403）。
+- `doc_id` 必须是该课程必修手册；`rev_id` 必须是**此刻**的现行修订，
+  且学员此刻对此手册有普通读权。旧修订或未来修订一律拒绝（409）。
+- 重复签收（同一课程/手册/学员、同一现行修订）是幂等的：返回同一条
+  签收，不改变仍然有效的签收及引用它的资格。
+
+### 签收失效（永久）
+
+以下任一事件使该学员**在该手册上**的签收永久失效：
+
+1. 该手册的现行修订更换（普通写入，或发布包上线/撤回产生新修订）。
+   即使新修订内容完全相同，也必须重新签收；
+2. 该学员失去该手册的读权（撤权，或普通写入整组替换读权时被移出集合）。
+   之后恢复读权**不会**复活旧签收；
+3. 该文档被彻底清除（`POST /documents/{id}/purge`）。
+
+失效是持久化的 `invalidated=1` 标记，不是删除；补签插入新记录、
+重新领证得到新编号。失效只针对涉及的文档——同一课程其它手册上尚未
+受影响的签收继续有效。
+
+### 资格
+
+```http
+POST /training/courses/{course_id}/qualification
+X-User: alice
+```
+
+- 所有必修手册都有一条**仍有效**的签收时才能领取，否则 409；
+- 重领仍有效的资格返回**同一编号**（`reissued: true`），不新增记录；
+- 资格引用它领取时使用的全部签收。任何一份失效，该编号即**永久无效**；
+  补签后需要重新领取，旧编号不复用。
+
+`GET /training/courses/{id}/progress` 返回每本手册的 `acknowledged`、
+签收时钉住的 `rev_id`、受限资料当前是否可读与当前资格编号——只有标识
+与状态，不包含任何正文，也不替学员保存正文副本。
+
+### 受限资料的读取
+
+受限资料的可读条件是：**普通读权 ∧ 至少一门以它为受限资料的课程的
+当前有效资格**。
+
+- 资格不能代替普通授权：没有读权时持有资格也读不到；
+- 普通读权不会因为资格而扩大：非受限文档仍只看 `readers` 表；
+- 规则统一用于 `GET /documents/{id}`、搜索启动与翻页（翻页时按**当前**
+  资格重新判定，资格失效即静默跳过），以及发布包提交、待审可见性、
+  按篇批准、上线与撤回里的读权判断；
+- 原有搜索快照规则继续适用：启动时固化的候选与修订不变，资格只在
+  实际返回内容前重新检查。
+
+### 与现有能力的交互
+
+- 普通写入、发布包上线与撤回、读权整组替换、撤权与彻底清除，都在与
+  状态变更相同的写事务里完成签收失效，因此读取、签收与领证的可见结果
+  与持久化状态一致；
+- 课程、名单、手册列表、签收与资格全部在 SQLite，跨重启保存；
+- 所有写入走 `DB.txn()` 串行化，并发签收/领证/换版可按某个先后顺序
+  解释，已完成的变更影响其后发起的请求（并发签收最多产生一条有效签收，
+  并发领证最多产生一个编号）。
+
+### 调用示例：开课 → 签收 → 领证 → 读受限资料
+
+```bash
+# 1) 管理员建文档：m1 为手册、ops 为受限资料（readers 为普通读权）
+curl -s -X POST localhost:8000/documents -H 'X-User: trainadmin' \
+  -H 'content-type: application/json' \
+  -d '{"doc_id":"m1","title":"安全手册","body":"...","readers":["alice"]}'
+curl -s -X POST localhost:8000/documents -H 'X-User: trainadmin' \
+  -H 'content-type: application/json' \
+  -d '{"doc_id":"ops","title":"实操","body":"...","readers":["alice"]}'
+
+# 2) 开课
+curl -s -X POST localhost:8000/admin/training/courses -H 'X-User: trainadmin' \
+  -H 'content-type: application/json' \
+  -d '{"students":["alice"],"manuals":["m1"],"restricted_doc_id":"ops"}'
+# => {"course_id":"<cid>", "manuals":["m1"], "restricted_doc_id":"ops", ...}
+
+# 3) alice 读手册，拿到现行 rev_id
+curl -s localhost:8000/documents/m1 -H 'X-User: alice'
+# => {"rev_id":"<rid>", ...}
+
+# 4) 签收、领证
+curl -s -X POST localhost:8000/training/courses/<cid>/acknowledgements \
+  -H 'X-User: alice' -H 'content-type: application/json' \
+  -d '{"doc_id":"m1","rev_id":"<rid>"}'
+curl -s -X POST localhost:8000/training/courses/<cid>/qualification \
+  -H 'X-User: alice'
+# => {"qual_id":"<qid>", "reissued": false, ...}
+
+# 5) 现在可以读受限资料（普通读权 + 有效资格）
+curl -s localhost:8000/documents/ops -H 'X-User: alice'
+# => {"body":"...", ...}
+```
+
+管理员/`trainadmin` 自身的资格与读取规则相同，没有额外豁免。
 
 ## 发布包（多人协作编辑 → 审阅 → 一次上线 / 单独撤回）
 
@@ -185,6 +322,11 @@ X-User: alice
   并发、清除拦截、跨重启审阅与撤回；
 - `tests/test_restart_recovery.py`：会话/游标/旧修订跨重启、清除标记
   跨重启、过期状态跨重启；
+- `tests/test_training.py`：管理员与课程校验（跨课程角色互斥、已清除
+  文档）、名单外拒绝、现行修订/读权签收、重复签收幂等、换版/撤权/整组
+  替换/清除导致的永久失效、不受影响签收保留、领证与重领同一编号、旧
+  资格永久无效、受限资料"读权 ∧ 资格"、搜索与发布包中的资格判定、
+  并发签收/领证/换版、跨重启；
 - `tests/test_chaos.py`：随机交错的清除-翻页压力与并发撤权补页不变量。
 
 并发测试通过 `app.state.hooks` 中默认空操作的异步钩子

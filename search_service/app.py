@@ -39,6 +39,7 @@ from .sessions import (
     SessionClosed,
     SessionService,
 )
+from .training import TrainingError, TrainingService
 
 
 class NoopHooks:
@@ -89,14 +90,33 @@ class ApproveIn(BaseModel):
     doc_id: str
 
 
+class CourseIn(BaseModel):
+    # 学员名单、必修手册与受限资料在开课时固定；课程没有修改接口。
+    students: list[str] = Field(default_factory=list)
+    manuals: list[str] = Field(default_factory=list)
+    restricted_doc_id: str
+
+
+class AcknowledgeIn(BaseModel):
+    doc_id: str
+    rev_id: str
+
+
 def _require_user(x_user: Optional[str]) -> str:
     if not x_user:
         raise HTTPException(status_code=401, detail="X-User header required")
     return x_user
 
 
-def create_app(db_path: str = ":memory:", ttl: float = 3600.0) -> FastAPI:
-    """应用工厂。:memory: 仅供单进程测试；重启测试需传文件路径。"""
+def create_app(
+    db_path: str = ":memory:", ttl: float = 3600.0,
+    training_admin: Optional[str] = None,
+) -> FastAPI:
+    """应用工厂。:memory: 仅供单进程测试；重启测试需传文件路径。
+
+    ``training_admin`` 是部署配置指定的培训管理员；为 None 时任何管理
+    接口都拒绝（失败关闭）。
+    """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -109,6 +129,9 @@ def create_app(db_path: str = ":memory:", ttl: float = 3600.0) -> FastAPI:
         app.state.docs = DocumentService(app.state.db, app.state.clock)
         app.state.packages = PackageService(
             app.state.db, app.state.clock, app.state.docs
+        )
+        app.state.training = TrainingService(
+            app.state.db, app.state.clock, training_admin
         )
         app.state.hooks = NoopHooks()
         app.state.purge_wait_timeout = 10.0
@@ -331,6 +354,72 @@ def create_app(db_path: str = ":memory:", ttl: float = 3600.0) -> FastAPI:
             return await s.packages.withdraw(package_id, user)
         except PackageError as exc:
             raise _package_error(exc)
+
+    # ------------------------------------------------------------ 培训 ----
+    def _training_error(exc: TrainingError) -> HTTPException:
+        return HTTPException(status_code=exc.status, detail=exc.message)
+
+    @app.post("/admin/training/courses")
+    async def open_course(req: Request, payload: CourseIn,
+                          x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.training.open_course(
+                user, payload.students, payload.manuals,
+                payload.restricted_doc_id,
+            )
+        except TrainingError as exc:
+            raise _training_error(exc)
+
+    @app.get("/training/courses")
+    async def list_courses(req: Request,
+                           x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        return {"courses": await s.training.list_courses(user)}
+
+    @app.get("/training/courses/{course_id}")
+    async def get_course(req: Request, course_id: str,
+                         x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.training.course_summary(course_id, user)
+        except TrainingError as exc:
+            raise _training_error(exc)
+
+    @app.get("/training/courses/{course_id}/progress")
+    async def course_progress(req: Request, course_id: str,
+                              x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.training.progress(course_id, user)
+        except TrainingError as exc:
+            raise _training_error(exc)
+
+    @app.post("/training/courses/{course_id}/acknowledgements")
+    async def acknowledge(req: Request, course_id: str, payload: AcknowledgeIn,
+                          x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.training.acknowledge(
+                course_id, user, payload.doc_id, payload.rev_id
+            )
+        except TrainingError as exc:
+            raise _training_error(exc)
+
+    @app.post("/training/courses/{course_id}/qualification")
+    async def claim_qualification(req: Request, course_id: str,
+                                  x_user: Optional[str] = Header(default=None)):
+        user = _require_user(x_user)
+        s = svc(req)
+        try:
+            return await s.training.claim_qualification(course_id, user)
+        except TrainingError as exc:
+            raise _training_error(exc)
 
     # ------------------------------------------------------ 会话生命周期 ----
     @app.delete("/search/sessions/{session_id}")

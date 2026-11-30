@@ -72,9 +72,10 @@ async def search_current(
     """在"当前"状态上检索：只考虑现行、未清除、且用户此刻可读的文档。
 
     搜索会话在启动瞬间调用一次，结果固化为会话候选；之后的增改与授权
-    变化都不再影响该会话。
+    变化都不再影响该会话。可读 = 普通读权 ∧（非受限资料 ∨ 持有对应课程
+    的当前有效资格）。
     """
-    readable = await db.readable_docs(user)
+    readable = await db.accessible_docs(user)
     needle = query.strip().lower()
     q_grams = trigrams(needle)
     prefilter: Optional[set[str]] = (

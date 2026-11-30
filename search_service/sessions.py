@@ -210,7 +210,8 @@ class SessionService:
                     doc_id = cand["doc_id"]
                     rev_id = cand["rev_id"]
                     # 每次返回内容前检查当前读权（不看会话启动时的快照读权）。
-                    if not await self.db.can_read(doc_id, user):
+                    # 受限资料还须此刻仍持有对应课程的有效资格。
+                    if not await self.db.can_access(doc_id, user):
                         skipped += 1
                         continue
                     rev = await self.db.get_revision(rev_id)

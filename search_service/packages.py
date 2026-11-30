@@ -89,12 +89,11 @@ async def _get_revision(c: Any, rev_id: str) -> Any:
     return await cur.fetchone()
 
 
-async def _can_read(c: Any, doc_id: str, user: str) -> bool:
-    cur = await c.execute(
-        "SELECT 1 FROM readers WHERE doc_id=? AND user=? LIMIT 1",
-        (doc_id, user),
-    )
-    return await cur.fetchone() is not None
+async def _can_read(
+    db: DB, c: Any, doc_id: str, user: str
+) -> bool:
+    """发布包内的读权判断，与普通读取使用同一规则（含受限资料资格）。"""
+    return await db.can_access(doc_id, user, c)
 
 
 # ------------------------------------------------------------------ 编解码 ----
@@ -170,7 +169,7 @@ class PackageService:
                     raise PackageConflict(
                         f"document {doc_id} has been purged"
                     )
-                if not await _can_read(c, doc_id, submitter):
+                if not await _can_read(self.db, c, doc_id, submitter):
                     raise PackageForbidden(
                         f"submitter cannot read document {doc_id}"
                     )
@@ -255,7 +254,7 @@ class PackageService:
             if user not in reviewers:
                 raise PackageForbidden("not a designated reviewer")
             # 审阅人必须当前仍可读该篇。
-            if not await _can_read(c, doc_id, user):
+            if not await _can_read(self.db, c, doc_id, user):
                 raise PackageForbidden("reviewer cannot read document")
             await self.db.add_package_approval(
                 c, package_id, doc_id, user, now
@@ -291,7 +290,7 @@ class PackageService:
                     raise PackageConflict(
                         f"document {doc_id} has been purged"
                     )
-                if not await _can_read(c, doc_id, user):
+                if not await _can_read(self.db, c, doc_id, user):
                     raise PackageForbidden(
                         f"submitter can no longer read document {doc_id}"
                     )
@@ -328,7 +327,7 @@ class PackageService:
         approvers = await self.db.package_approvers(package_id, doc_id)
         valid = [
             u for u in approvers
-            if u in reviewers and await _can_read(c, doc_id, u)
+            if u in reviewers and await _can_read(self.db, c, doc_id, u)
         ]
         if len(set(valid)) < 2:
             raise PackageConflict(
@@ -379,7 +378,7 @@ class PackageService:
                     raise PackageConflict(
                         f"document {doc_id} has been purged"
                     )
-                if not await _can_read(c, doc_id, user):
+                if not await _can_read(self.db, c, doc_id, user):
                     raise PackageForbidden(
                         f"submitter can no longer read document {doc_id}"
                     )
@@ -505,7 +504,7 @@ class PackageService:
             if pkg["submitter"] != user and user not in reviewers:
                 continue
             # 任何一方都必须当前仍可读该篇才可见待审内容。
-            if not await self.db.can_read(doc_id, user):
+            if not await self.db.can_access(doc_id, user):
                 continue
             if await self.db.get_document(doc_id) is None:
                 continue

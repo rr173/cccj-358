@@ -208,6 +208,12 @@ async def purge_document(
                 await c.execute(
                     "DELETE FROM package_approvals WHERE doc_id=?", (doc_id,)
                 )
+                # 培训：所有涉及该文档的签收永久失效（引用它们的资格随之
+                # 永久无效）。课程、名单与手册列表保留（课程配置不随文档
+                # 清除而消失），但此后不会再有任何有效签收。
+                await db.invalidate_acks_for_doc(
+                    c, doc_id, now, "document purged"
+                )
         except BaseException:
             # 超时等失败路径：字节未动，撤销门闩，允许客户端重试。
             await registry.cancel_purge(doc_id)
